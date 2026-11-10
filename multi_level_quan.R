@@ -1,3 +1,13 @@
+# Load numerical routines.
+.brpetel_sources <- Filter(Negate(is.null), lapply(sys.frames(), function(f) f$ofile))
+.brpetel_file <- if (length(.brpetel_sources)) tail(.brpetel_sources,1)[[1]] else NULL
+if (is.null(.brpetel_file)) {
+  .brpetel_arg <- grep("^--file=", commandArgs(FALSE), value = TRUE)
+  if (length(.brpetel_arg)) .brpetel_file <- sub("^--file=", "", .brpetel_arg[1])
+}
+.brpetel_dir <- if (is.null(.brpetel_file)) getwd() else dirname(normalizePath(.brpetel_file))
+source(file.path(.brpetel_dir, "brpetel_numerics.R"))
+
 ######Example of Multiple quantile modeling with common slopes
 library(MASS)
 library(coda)
@@ -43,126 +53,13 @@ gr <- function(w) {
 
 ### compute the full gradient ETEL
 lel_full <- function(w) {
-  d=6
-  l0<-rep(0,d)
-  
-  
-  Xg=gr_full(w)  # Xg is n by d, obtained from some function gr
-  n <- nrow(Xg)  # Number of rows in Xg
-  l0<-rep(0,d)
- 
-  a0 <- exp(Xg %*% l0)
-  
-  # Initialize matrices and vectors
-  H <- matrix(0, ncol = d, nrow = d)
-  G <- rep(0, d)
-  iend <- 1
-  ite=0
-  tryCatch({
-    while (iend == 1) {
-      ite=ite+1
-    
-      Xg_weighted <- sweep(Xg, 1, a0, "*")
-      H <- t(Xg) %*% Xg_weighted / n
-      G <- colSums(Xg_weighted) / n
-      gamma <- 1
-      HG=solve(H) %*% G
-      l1 <- l0 - gamma * HG
-      
-      a1 <- exp(Xg %*% l1)
-      
-      
-      if (mean(a1) <= mean(a0)) {
-        l0 <- l1
-        a0 <- a1
-      } else {
-        iiend <- 1
-        while (iiend == 1 && gamma > 0.00001) {
-          gamma <- gamma * 0.5
-          l1 <- l0 - gamma * HG
-          a1 <- exp(Xg %*% l1)
-          if (mean(a1) <= mean(a0)) {
-            iiend <- 0
-          }
-        }
-        l0 <- l1
-        a0 <- a1
-      }
-      
-      if ((norm(HG) <= 0.000001) || ite>10) {
-        iend <- 0
-      }
-    }
-    
-  
-    lss <- Xg %*% l0
-    s <- sum(exp(lss))
-   
-    return(sum(lss) - n * log(s))},
-    
-    error = function(e) {
-      return(-Inf)
-    })
-  
+  brpetel_etel(gr_full(w))$logL
 }
 
 
 ### compute the Riemannian gradient ETEL
 lel <- function(w) {
-  d=4
-  l0<-rep(0,d)
-  Xg=gr(w)  
-  n <- nrow(Xg)   
-  l0<-rep(0,d)
-  a0 <- exp(Xg %*% l0)
-  H <- matrix(0, ncol = d, nrow = d)
-  G <- rep(0, d)
-  iend <- 1
-  ite=0
-  tryCatch({
-    while (iend == 1) {
-      ite=ite+1
-      Xg_weighted <- sweep(Xg, 1, a0, "*")
-      H <- t(Xg) %*% Xg_weighted / n
-      G <- colSums(Xg_weighted) / n
-      gamma <- 1
-      HG=solve(H) %*% G
-      l1 <- l0 - gamma * HG
-      
-      a1 <- exp(Xg %*% l1)
-      
-      
-      if (mean(a1) <= mean(a0)) {
-        l0 <- l1
-        a0 <- a1
-      } else {
-        iiend <- 1
-        while (iiend == 1 && gamma > 0.00001) {
-          gamma <- gamma * 0.5
-          l1 <- l0 - gamma * HG
-          a1 <- exp(Xg %*% l1)
-          if (mean(a1) <= mean(a0)) {
-            iiend <- 0
-          }
-        }
-        l0 <- l1
-        a0 <- a1
-      }
-      
-      if ((norm(HG) <= 0.000001) || ite>10) {
-        iend <- 0
-      }
-    }
-    
- 
-    lss <- Xg %*% l0
-    s <- sum(exp(lss))
-    return(sum(lss) - n * log(s))},
-    
-    error = function(e) {
-      return(-Inf)
-    })
-  
+  brpetel_etel(gr(w))$logL
 }
 
  
@@ -180,10 +77,11 @@ ESSize=matrix(0,nrow=3,ncol=6)
 MSE_M=rep(0,3)
 MSE=rep(0,3)
 tau=c(0.2,0.4,0.7)
-Total_time=1000
+#set Total_time=getOption("brpetel.replicates", 1000L) for full experiments
+Total_time=getOption("brpetel.replicates", 10L)
 
 
-fac=0.1
+fac=getOption("brpetel.quantile_epsilon", 0.1)
 #fac=0 for correctly specified setting
 w_true=rbind(qlaplace(tau),1+fac*qlaplace(tau))
 if(fac==0)
@@ -191,7 +89,7 @@ if(fac==0)
 w_tM=w_true
 }else{
   #compute the risk minimizer over manifold
-  n=500000
+  n=getOption("brpetel.population_n", 500000L)
   X=mvrnorm(n,rep(0,1),diag(1,1))
   err=rlaplace(n,0,1)
   Y=X+(fac*X+1)*err
@@ -214,7 +112,7 @@ w_tM=w_true
 
 for (time in 1:Total_time)
 {
-  n=500
+  n=getOption("brpetel.n", 500L)
   X=mvrnorm(n,rep(0,1),diag(1,1))
   err=rlaplace(n,0,1)
   
@@ -237,27 +135,31 @@ for (time in 1:Total_time)
   alpha=2*(log(n))
   
   
+  # The proposal uses covariance I_4/n in the free coefficients.
   ###########################BPETEL_M#####################################
   
   #########################################################################
-  KK=15000
+  KK=getOption("brpetel.steps", 15000L)
+  burnin=getOption("brpetel.burnin", 1999L)
+  if (burnin < 0 || KK - burnin < 2L) stop("Retain at least two draws after burn-in.")
+  keep=seq.int(burnin + 1L, KK)
   accp=0
   Theta= matrix(0,nrow=KK, ncol=6)
   Theta[1,]=c(t(w0_M))
+  if(any(abs(Theta[1,])>100)) stop("Initial state is outside the prior support.")
   q1=lel_full(matrix(Theta[1,],ncol=3,byrow=TRUE))-alpha*er(matrix(Theta[1,],ncol=3,byrow=TRUE))
+  brpetel_check_initial(q1)
   for (l in 2:KK)
   {ss=mvrnorm(1,Theta[l-1,1:4], diag(c(1/n,1/n,1/n,1/n)))
   ss=rbind(ss[1:3],rep(ss[4],3))
-  q2=lel_full(ss)-alpha*er(ss)
-  if(any(abs(ss) > 100))
-  {t=0 }else
-    t=exp(q2-q1)
-  if (t>1)
+  q2=if (any(abs(ss)>100)) -Inf else lel_full(ss)-alpha*er(ss)
+  t=q2-q1  # log acceptance ratio
+  if (t>=0)
   {Theta[l,]=c(t(ss))
   q1=q2
   accp=accp+1}else
   {u=runif(1,0,1)
-  if (u<t)
+  if (log(u)<t)
   {Theta[l,]=c(t(ss))
   q1=q2
   accp=accp+1
@@ -265,7 +167,7 @@ for (time in 1:Total_time)
   {Theta[l,]=Theta[l-1,]}
   }
   }
-  Theta_1=Theta[2000:KK,]
+  Theta_1=Theta[keep,,drop=FALSE]
   
 
   
@@ -275,20 +177,20 @@ for (time in 1:Total_time)
   accp=0
   Theta= matrix(0,nrow=KK, ncol=6)
   Theta[1,]=c(t(w0_M))
+  if(any(abs(Theta[1,])>100)) stop("Initial state is outside the prior support.")
   q1=lel(matrix(Theta[1,],ncol=3,byrow=TRUE))-alpha*er(matrix(Theta[1,],ncol=3,byrow=TRUE))
+  brpetel_check_initial(q1)
   for (l in 2:KK)
   {ss=mvrnorm(1,Theta[l-1,1:4],diag(c(1/n,1/n,1/n,1/n)))
   ss=rbind(ss[1:3],rep(ss[4],3))
-  q2=lel(ss)-alpha*er(ss)
-  if(any(abs(ss) > 100))
-  {t=0 }else
-    t=exp(q2-q1)
-  if (t>1)
+  q2=if (any(abs(ss)>100)) -Inf else lel(ss)-alpha*er(ss)
+  t=q2-q1  # log acceptance ratio
+  if (t>=0)
   {Theta[l,]=c(t(ss))
   q1=q2
   accp=accp+1}else
   {u=runif(1,0,1)
-  if (u<t)
+  if (log(u)<t)
   {Theta[l,]=c(t(ss))
   q1=q2
   accp=accp+1
@@ -296,7 +198,7 @@ for (time in 1:Total_time)
   {Theta[l,]=Theta[l-1,]}
   }
   }
-  Theta_2=Theta[2000:KK,]
+  Theta_2=Theta[keep,,drop=FALSE]
   
  
   
@@ -311,20 +213,20 @@ for (time in 1:Total_time)
   accp=0
   Theta= matrix(0,nrow=KK, ncol=6)
   Theta[1,]=c(t(w0))
+  if(any(abs(Theta[1,])>100)) stop("Initial state is outside the prior support.")
   q1=lel_full(matrix(Theta[1,],ncol=3,byrow=TRUE))-alpha*er(matrix(Theta[1,],ncol=3,byrow=TRUE))
+  brpetel_check_initial(q1)
   for (l in 2:KK)
   {ss=mvrnorm(1,Theta[l-1,],  diag(c(1/n,1/n,1/n,1/n,1/n,1/n)))
   ss=rbind(ss[1:3],ss[4:6])
-  q2=lel_full(ss)-alpha*er(ss)
-  if(any(abs(ss) > 100))
-  {t=0 }else
-    t=exp(q2-q1)
-  if (t>1)
+  q2=if (any(abs(ss)>100)) -Inf else lel_full(ss)-alpha*er(ss)
+  t=q2-q1  # log acceptance ratio
+  if (t>=0)
   {Theta[l,]=c(t(ss))
   q1=q2
   accp=accp+1}else
   {u=runif(1,0,1)
-  if (u<t)
+  if (log(u)<t)
   {Theta[l,]=c(t(ss))
   q1=q2
   accp=accp+1
@@ -332,7 +234,7 @@ for (time in 1:Total_time)
   {Theta[l,]=Theta[l-1,]}
   }
   }
-  Theta_3=Theta[2000:KK,]
+  Theta_3=Theta[keep,,drop=FALSE]
   
   
   
@@ -344,18 +246,18 @@ for (time in 1:Total_time)
   {Theta=Theta_list[[i]]
   
   for (j in 1:4)
-  {seqq=sort(Theta[,j])
-  l1=seqq[length(Theta[,j])*0.05]
-  u1=seqq[length(Theta[,j])*0.95]
-  l2=seqq[length(Theta[,j])*0.025]
-  u2=seqq[length(Theta[,j])*0.975]
+  {limits=quantile(Theta[,j], c(0.05,0.95,0.025,0.975), type=1, names=FALSE)
+  l1=limits[1]
+  u1=limits[2]
+  l2=limits[3]
+  u2=limits[4]
   #### credible interval length
   cl90[i,j]=cl90[i,j]+(u1-l1)/Total_time
   cl95[i,j]=cl95[i,j]+(u2-l2)/Total_time
   #coverage for covering risk minimizer on manifold
   if(( c(t(w_tM))[j]<=u1)&&( c(t(w_tM))[j]>=l1))
     covpp90[i,j]=covpp90[i,j]+1/Total_time
-  if(( c(t(w_tM))[j]<=u2)&&( c(t(w_tM))[j]>=l1))
+  if(( c(t(w_tM))[j]<=u2)&&( c(t(w_tM))[j]>=l2))
     covpp95[i,j]=covpp95[i,j]+1/Total_time
  
   }
@@ -378,18 +280,18 @@ for (time in 1:Total_time)
   MSE_M[3]=MSE_M[3]+sum((apply(Theta,2,mean)-c(t(w_tM)))^2)/Total_time
   MSE[3]=MSE[3]+sum((apply(Theta,2,mean)-c(t(w_true)))^2)/Total_time
   for (j in 1:4)
-  {seqq=sort(Theta[,j])
-  l1=seqq[length(Theta[,j])*0.05]
-  u1=seqq[length(Theta[,j])*0.95]
-  l2=seqq[length(Theta[,j])*0.025]
-  u2=seqq[length(Theta[,j])*0.975]
+  {limits=quantile(Theta[,j], c(0.05,0.95,0.025,0.975), type=1, names=FALSE)
+  l1=limits[1]
+  u1=limits[2]
+  l2=limits[3]
+  u2=limits[4]
   #### credible interval length
   cl90[3,j]=cl90[3,j]+(u1-l1)/Total_time
   cl95[3,j]=cl95[3,j]+(u2-l2)/Total_time
   #coverage for covering Euclidean risk minimizer  
   if((c(t(w_true))[j]<=u1)&&(c(t(w_true))[j]>=l1))
     covpp90[3,j]=covpp90[3,j]+1/Total_time
-  if((c(t(w_true))[j]<=u2)&&(c(t(w_true))[j]>=l1))
+  if((c(t(w_true))[j]<=u2)&&(c(t(w_true))[j]>=l2))
     covpp95[3,j]=covpp95[3,j]+1/Total_time
   }
   
@@ -410,3 +312,4 @@ print("MSE")
 print(MSE)
 print(tau)
 print(fac)
+print(n)

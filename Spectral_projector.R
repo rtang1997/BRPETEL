@@ -1,3 +1,13 @@
+# Load numerical routines.
+.brpetel_sources <- Filter(Negate(is.null), lapply(sys.frames(), function(f) f$ofile))
+.brpetel_file <- if (length(.brpetel_sources)) tail(.brpetel_sources,1)[[1]] else NULL
+if (is.null(.brpetel_file)) {
+  .brpetel_arg <- grep("^--file=", commandArgs(FALSE), value = TRUE)
+  if (length(.brpetel_arg)) .brpetel_file <- sub("^--file=", "", .brpetel_arg[1])
+}
+.brpetel_dir <- if (is.null(.brpetel_file)) getwd() else dirname(normalizePath(.brpetel_file))
+source(file.path(.brpetel_dir, "brpetel_numerics.R"))
+
 ##Code for simulation of Spectral projectors of the covariance matrix####
 
 library(pracma)
@@ -11,17 +21,17 @@ p=3
 r=2
 D=p^2
 d=p*r-0.5*r*(r+1)-(0.5*r^2-0.5*r)
- 
-t=0
-theta_true=t(matrix(c(   0.98425068, -0.01173059, 0.12395027,
-                         -0.01173059, 0.99126269, 0.09232205,
-                         0.12395027, 0.09232205,0.02448663),ncol=p))
+
+Sigma0=matrix(0.1,nrow=p,ncol=p)
+diag(Sigma0)=c(1,1.2,0.3)
+u_true=eigen(Sigma0/2+diag(p)/6,symmetric=TRUE)$vectors[,seq_len(r),drop=FALSE]
+theta_true=tcrossprod(u_true)
 
  
 meanerror=rep(0,3)
 covpp90=matrix(0,nrow=3,ncol=4)
 covpp95=matrix(0,nrow=3,ncol=4)
-Total_time=2
+Total_time=getOption("brpetel.replicates", 2L)
 ###################Define Loss function and gradient of Loss function###################
 
 ##################################################################################
@@ -104,25 +114,46 @@ return(Q)
 
 
 
-project<-function(w,V)
-{w=matrix(w,ncol=1)
-a=rep(0,D-d)
-i=0
-flag=0
-epsilon=0.00001
-nmax=10
-for (i in 1:50)
-{x=w+V%*%a
-Jq=Jacobian(matrix(x,ncol=p))
-qx=qq(matrix(x,ncol=p))
-JqV=t(Jq)%*%V
-delta=-1*solve(t(JqV)%*%JqV)%*%t(JqV)%*%matrix(qx,ncol=1)
-a=a+delta
-if(sqrt(t(qx)%*%qx)<=epsilon)
-{flag=1
-i=10}
+# Form a tangent frame from the two eigenspaces of a rank-r projector.
+# Rank detection on the redundant constraint Jacobian is unstable at
+# numerically retracted points.
+tangent_frame <- function(w) {
+  A <- matrix(w,nrow=p,ncol=p)
+  U <- eigen((A+t(A))/2,symmetric=TRUE)$vectors
+  V <- matrix(0,nrow=D,ncol=d)
+  k <- 0L
+  for (i in seq_len(r)) {
+    for (j in seq.int(r+1L,p)) {
+      B <- tcrossprod(U[,i],U[,j])
+      k <- k+1L
+      V[,k] <- c((B+t(B))/sqrt(2))
+    }
+  }
+  V
 }
-return(c(a,flag))
+
+project <- function(w,V) {
+  w <- matrix(w,ncol=1); a <- numeric(ncol(V)); flag <- 0
+  control <- brpetel_control()
+  tolerance <- min(control$projection_tol,1e-10)
+  for (i in seq_len(control$projection_max_iter)) {
+    x <- w+V%*%a; qx <- qq(matrix(x,ncol=p))
+    if (sqrt(sum(qx^2)) <= tolerance) { flag <- 1; break }
+    JqV <- t(Jacobian(matrix(x,ncol=p)))%*%V
+    delta <- tryCatch(qr.solve(JqV,-qx), error=function(e) NULL)
+    if (is.null(delta) || any(!is.finite(delta))) break
+    gamma <- 1; accepted <- FALSE
+    for (j in seq_len(control$max_backtrack)) {
+      candidate <- a+gamma*delta
+      if (sum(qq(matrix(w+V%*%candidate,ncol=p))^2) < sum(qx^2)) {
+        a <- candidate; accepted <- TRUE; break
+      }
+      gamma <- gamma/2
+    }
+    if (!accepted) break
+  }
+  if (sqrt(sum(qq(matrix(w+V%*%a,ncol=p))^2)) <= tolerance) flag <- 1
+  c(a,flag)
 }
 
 
@@ -136,65 +167,8 @@ return(c(a,flag))
 
 
 lel <- function(w,l0,V) {
-  
-   
-  
-  Xg=gr(V)  
-  n <- nrow(Xg)   
-  a0 <- exp(Xg %*% l0)
-  
-  
-  H <- matrix(0, ncol = d, nrow = d)
-  G <- rep(0, d)
-  iend <- 1
-  ite=0
-  tryCatch({
-    while (iend == 1) {
-      ite=ite+1
-    
-      Xg_weighted <- sweep(Xg, 1, a0, "*")
-      H <- t(Xg) %*% Xg_weighted / n
-      G <- colSums(Xg_weighted) / n
-      gamma <- 1
-      HG=solve(H) %*% G
-      l1 <- l0 - gamma * HG
-      
-      a1 <- exp(Xg %*% l1)
-      
-      
-      if (mean(a1) <= mean(a0)) {
-        l0 <- l1
-        a0 <- a1
-      } else {
-        iiend <- 1
-        while (iiend == 1 && gamma > 0.00001) {
-          gamma <- gamma * 0.5
-          l1 <- l0 - gamma * HG
-          a1 <- exp(Xg %*% l1)
-          if (mean(a1) <= mean(a0)) {
-            iiend <- 0
-          }
-        }
-        l0 <- l1
-        a0 <- a1
-      }
-      
-      if ((norm(HG) <= 0.000001) || ite>10) {
-        iend <- 0
-      }
-    }
-    
-   
-    lss <- Xg %*% l0
-    s <- sum(exp(lss))
-   
-    return(c(l0,sum(lss) - n * log(s)))},
-    
-    error = function(e) {
-      
-      return(c(rep(0,d),-Inf))
-    })
-  
+  fit <- brpetel_etel(gr(V))
+  c(fit$lambda, fit$logL)
 }
 
 
@@ -209,12 +183,12 @@ for(time in 1:Total_time)
   
   ##########################################################
   
-  n=500
+  n=getOption("brpetel.n", 500L)
   X=matrix(0,nrow=n,ncol=p)
   for(i in 1:n)
   {u=runif(1,0,1)
   if(u<=0.5)
-  {X[i,]=mvrnorm(1,rep(0,p),matrix(c(1,0.1,0.1,0.1,1.2,0.1,0.1,0.1,0.3),ncol=p))}else{
+  {X[i,]=mvrnorm(1,rep(0,p),Sigma0)}else{
     X[i,]=runif(3,-1,1)
   }}
   
@@ -234,20 +208,22 @@ for(time in 1:Total_time)
   w=up[,1]%*%t(up[,1])+up[,2]%*%t(up[,2]) 
   
   ###############generate Markov chain using RRWM########
-  L=5000
+  L=getOption("brpetel.steps", 5000L)
   alpha=2*log(n)
   theta0= matrix(w,ncol=1)
-  burnin=500
+  burnin=getOption("brpetel.burnin", 500L)
   sigma=0.15/sqrt(n/500)
   accp=0
   Theta=matrix(0,nrow=L+1,ncol=D)
   Theta[1,]=theta0
   
-  V=nullspace(t(Jacobian(matrix(theta0,ncol=p))))
+  V=tangent_frame(theta0)
   Vp=matrix(nullspace(t(V)),nrow=D,ncol=D-d)
   lt0=lel(matrix(theta0,ncol=p),rep(0,d),V)
   lambda=lt0[1:d]
   lt=lt0[d+1]
+brpetel_check_initial(lt)
+  # Isotropic covariance sigma^2 I in orthonormal tangent frames: normalizers cancel.
   for(t in 1:L)
   {v=mvrnorm(1,rep(0,d),sigma^2*diag(1,d))
   tv=V%*%v
@@ -256,8 +232,8 @@ for(time in 1:Total_time)
   {Theta[t+1,]=Theta[t,]
   }else{ 
     y=Theta[t,]+tv+Vp%*%aflag[1:(D-d)]
-    Vy=nullspace(t(Jacobian(matrix(y,ncol=p))))
-    if((dim(Vy)[2]!=d)|| (t(y)%*%y>100))
+    Vy=tangent_frame(y)
+    if(t(y)%*%y>100)
     {Theta[t+1,]=Theta[t,]
     }else
     {Vyp=matrix(nullspace(t(Vy)),nrow=D,ncol=D-d)
@@ -266,12 +242,12 @@ for(time in 1:Total_time)
     ly0=lel(matrix(y,ncol=p),lambda,Vy)
     ly=ly0[d+1]
     
-    u0=exp(ly-alpha*er(matrix(y,ncol=p))-(lt-alpha*er(matrix(Theta[t,],ncol=p))))*exp((t(v)%*%v-t(tvprime)%*%tvprime)/(2*sigma^2))
-    if(u>u0)
+  u0=(ly-alpha*er(matrix(y,ncol=p))-(lt-alpha*er(matrix(Theta[t,],ncol=p))))+((t(v)%*%v-t(tvprime)%*%tvprime)/(2*sigma^2))  # log acceptance ratio
+    if(!brpetel_log_accept(u0,u))
     {Theta[t+1,]=Theta[t,]
     }else{
       raflag=project((y+Vy%*%tvprime),Vyp)
-      if(raflag[D-d+1]==0)
+      if(raflag[D-d+1]==0 || sqrt(sum((y+Vy%*%tvprime+Vyp%*%raflag[1:(D-d)]-Theta[t,])^2)) > brpetel_control()$projection_tol)
       {Theta[t+1,]=Theta[t,]
       }else{
         Theta[t+1,]=y
@@ -296,15 +272,15 @@ for(time in 1:Total_time)
   
   #####################################*#############################################
   alpha=0.95
-  L=3000
+  L=getOption("brpetel.steps", 3000L)
   theta0= matrix(w,ncol=1)
-  burnin=500
+  burnin=getOption("brpetel.burnin", 500L)
   sigma=0.15/sqrt(n/500)
   accp=0
   Theta=matrix(0,nrow=L+1,ncol=D)
   Theta[1,]=theta0
   hh=sample(seq(1,n,1),n,replace=TRUE)
-  V=nullspace(t(Jacobian(matrix(theta0,ncol=p))))
+  V=tangent_frame(theta0)
   Vp=matrix(nullspace(t(V)),nrow=D,ncol=D-d)
   lt=er(matrix(Theta[1,],ncol=p))
   Dv1=numeric()
@@ -318,8 +294,8 @@ for(time in 1:Total_time)
   Dv1[t+1]=Dv1[t]
   }else{ 
     y=Theta[t,]+tv+Vp%*%aflag[1:(D-d)]
-    Vy=nullspace(t(Jacobian(matrix(y,ncol=p))))
-    if(dim(Vy)[2]!=d|| (t(y)%*%y>100))
+    Vy=tangent_frame(y)
+    if(t(y)%*%y>100)
     {Theta[t+1,]=Theta[t,]
     Dv1[t+1]=Dv1[t]
     }else
@@ -327,13 +303,13 @@ for(time in 1:Total_time)
     tvprime=t(Vy)%*%(Theta[t,]-y)
     u=runif(1,0,1)
     ly=er(matrix(y,ncol=p))
-    u0=exp(-n*alpha*ly-Dv1[t])*exp((t(v)%*%v-t(tvprime)%*%tvprime)/(2*sigma^2)) 
-    if(u>u0)
+  u0=(-n*alpha*ly-Dv1[t])+((t(v)%*%v-t(tvprime)%*%tvprime)/(2*sigma^2))  # log acceptance ratio
+    if(!brpetel_log_accept(u0,u))
     {Theta[t+1,]=Theta[t,]
     Dv1[t+1]=Dv1[t]
     }else{
       raflag=project((y+Vy%*%tvprime),Vyp)
-      if(raflag[D-d+1]==0)
+      if(raflag[D-d+1]==0 || sqrt(sum((y+Vy%*%tvprime+Vyp%*%raflag[1:(D-d)]-Theta[t,])^2)) > brpetel_control()$projection_tol)
       {Theta[t+1,]=Theta[t,]
       Dv1[t+1]=Dv1[t]
       }else{
@@ -361,7 +337,7 @@ for(time in 1:Total_time)
   S=t(X)%*%X+diag(1,p)
  
   
-  L=3000
+  L=getOption("brpetel.steps", 3000L)
   Theta=matrix(0,nrow=L,ncol=D)
   for(t in 1:L)
   { a=rinvwishart(v,S)
@@ -383,7 +359,7 @@ for(time in 1:Total_time)
   ytheta=matrix(0,nrow=dim(TTheta)[1],ncol=d)
   x=Thetap
   
-  Vthetap=nullspace(t(Jacobian(matrix(x,ncol=p))))
+  Vthetap=tangent_frame(x)
   ytheta=(TTheta-matrix(Thetap,nrow=dim(TTheta)[1],ncol=dim(TTheta)[2],byrow=TRUE))%*%(Vthetap)
   
   Sigmap=cov(ytheta)
@@ -392,10 +368,12 @@ for(time in 1:Total_time)
   seq1=sort(yytheta)
   u1=seq1[dim(ytheta)[1]*0.95]
   true_u=t(matrix(theta_true,ncol=1)-Thetap)%*%Vthetap%*%iSigmap%*%t(Vthetap)%*%(matrix(theta_true,ncol=1)-Thetap)
-  if(true_u<=u1)
+  # On this Grassmannian the tangent chart is injective within distance 1.
+  in_chart=sqrt(sum((c(theta_true)-Thetap)^2)) < 1
+  if(in_chart && true_u<=u1)
     covpp95[jj,1]=covpp95[jj,1]+1
   u2=seq1[dim(ytheta)[1]*0.9]
-  if(true_u<=u2)
+  if(in_chart && true_u<=u2)
     covpp90[jj,1]=covpp90[jj,1]+1
   
   meanerror[jj]=meanerror[jj]+norm(matrix(matrix(Thetap,ncol=p)-theta_true,ncol=1),"F")/Total_time

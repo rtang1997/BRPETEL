@@ -1,3 +1,13 @@
+# Load numerical routines.
+.brpetel_sources <- Filter(Negate(is.null), lapply(sys.frames(), function(f) f$ofile))
+.brpetel_file <- if (length(.brpetel_sources)) tail(.brpetel_sources,1)[[1]] else NULL
+if (is.null(.brpetel_file)) {
+  .brpetel_arg <- grep("^--file=", commandArgs(FALSE), value = TRUE)
+  if (length(.brpetel_arg)) .brpetel_file <- sub("^--file=", "", .brpetel_arg[1])
+}
+.brpetel_dir <- if (is.null(.brpetel_file)) getwd() else dirname(normalizePath(.brpetel_file))
+source(file.path(.brpetel_dir, "brpetel_numerics.R"))
+
 #Example of Reduced-rank multi-response regression
 
 library(MASS)
@@ -31,23 +41,19 @@ tangentp<-function(u,v,Y)
 {return(u%*%Y+Y%*%v-u%*%Y%*%v)}
 
 
-solvepro<-function(u,v,nu,theta0)
-{ theta=project(theta0+matrix(nu,ncol=p))
-alpha=0.5
-iend=1
-flag=0
-for(iteration in 1:30)
-{if (iend==1)
-{gr=Lgradient(u,v,matrix(nu,ncol=p),theta0,theta)
-gr1=tangentp(u,v,gr)
-theta=project(theta-alpha*gr1)
-if(norm(gr1,"F")<=10^(-5))
-{flag=1}
-}
-  
-}
-theta=matrix(theta,ncol=1)
-return(c(theta,flag))
+solvepro <- function(u,v,nu,theta0) {
+  nu <- matrix(nu,ncol=p)
+  theta <- project(theta0+nu)
+  control <- brpetel_control()
+  flag <- 0
+  for (iteration in seq_len(control$projection_max_iter)) {
+    residual <- tangentp(u,v,theta-theta0)-nu
+    if (norm(residual,"F") <= control$projection_tol) { flag <- 1; break }
+    gr <- Lgradient(u,v,nu,theta0,theta)
+    theta <- project(theta-0.5*tangentp(u,v,gr))
+  }
+  if (norm(tangentp(u,v,theta-theta0)-nu,"F") <= control$projection_tol) flag <- 1
+  c(as.vector(theta),flag)
 }
 
 #### compute the Riemannian gradient
@@ -64,61 +70,8 @@ gr <- function(w,V) {
  
 ##### compute RETEL function
 lel <- function(w,l0,V) {
- 
-  Xg=gr(w,V)  
-  n <- nrow(Xg)  
-  a0 <- exp(Xg %*% l0)
-  H <- matrix(0, ncol = d, nrow = d)
-  G <- rep(0, d)
-  iend <- 1
-  ite=0
-  tryCatch({
-    while (iend == 1) {
-      ite=ite+1
-
-      Xg_weighted <- sweep(Xg, 1, a0, "*")
-      H <- t(Xg) %*% Xg_weighted / n
-      G <- colSums(Xg_weighted) / n
-      gamma <- 1
-      HG=solve(H) %*% G
-      l1 <- l0 - gamma * HG
-      
-      a1 <- exp(Xg %*% l1)
-      
-      
-      if (mean(a1) <= mean(a0)) {
-        l0 <- l1
-        a0 <- a1
-      } else {
-        iiend <- 1
-        while (iiend == 1 && gamma > 0.00001) {
-          gamma <- gamma * 0.5
-          l1 <- l0 - gamma * HG
-          a1 <- exp(Xg %*% l1)
-          if (mean(a1) <= mean(a0)) {
-            iiend <- 0
-          }
-        }
-        l0 <- l1
-        a0 <- a1
-      }
-      
-      if ((norm(HG) <= 0.000001) || ite>10) {
-        iend <- 0
-      }
-    }
-    
-  
-    lss <- Xg %*% l0
-    s <- sum(exp(lss))
-    
-  
-    return(c(l0,sum(lss) - n * log(s)))},
-    
-    error = function(e) {
-      return(c(rep(0,d),-Inf))
-    })
-  
+  fit <- brpetel_etel(gr(w,V))
+  c(fit$lambda, fit$logL)
 }
 
   
@@ -129,16 +82,16 @@ cl95=rep(0,3)
 ESSize=rep(0,3)
  
 MSE=rep(0,3)
-Total_time=1000
+Total_time=getOption("brpetel.replicates", 1L)
 for(time in 1:Total_time)
 {
-  n=1000
+  n=getOption("brpetel.n", 1000L)
   m=2
   p=2
   r=1
   D=m*p
   d=m*r+p*r-r^2 
-  rho=0.3
+  rho=getOption("brpetel.regression_rho", 0.3)
   #rho=0 for correctly specified likelihood
   Sigma=matrix(c(1,rho,rho,1),nrow=2)
   
@@ -160,7 +113,10 @@ for(time in 1:Total_time)
   
   ######Run the RRWM algorithm for Bayeian RPETEL################
   alpha=2*log(n)
-  L=30000
+  L=getOption("brpetel.steps", 12000L)
+  burnin=getOption("brpetel.burnin", 2000L)
+  if (burnin < 0 || L - burnin < 2L) stop("Retain at least two draws after burn-in.")
+  keep=seq.int(burnin + 2L, L + 1L)
   accp=0
   theta0=gg1
   Theta=matrix(0,nrow=L+1,ncol=D)
@@ -176,8 +132,10 @@ for(time in 1:Total_time)
   lt0=lel(matrix(Theta[1,],ncol=p),rep(0,d),V)
   lambda=lt0[1:d]
   lt=lt0[d+1]
+brpetel_check_initial(lt)
   
 
+  # Isotropic covariance sigma^2 I in orthonormal tangent frames: normalizers cancel.
   for(t in 1:L)
   {nu1=mvrnorm(1,rep(0,d),sigma^2*diag(1,d))
   nu=V%*%nu1
@@ -186,7 +144,7 @@ for(time in 1:Total_time)
   {Theta[t+1,]=Theta[t,]
   }else{
     y=aflag[1:(m*p)]
-    if(t(y)%*%y>100){
+    if(sum(y^2)>100^2){
       Theta[t+1,]=Theta[t,]
     }else{
     U1=svd(matrix(y,ncol=p))$u[,1:r]
@@ -198,12 +156,12 @@ for(time in 1:Total_time)
     u=runif(1,0,1)
     ly0=lel(matrix(y,ncol=p),lambda,Vy)
     ly=ly0[d+1]
-    ut=exp(ly-alpha*er(matrix(y,ncol=p))-(lt-alpha*er(matrix(Theta[t,],ncol=p))))*exp((t(nu)%*%nu-t(tvprime)%*%tvprime)/(2*sigma^2))
-    if(u>ut)
+  ut=(ly-alpha*er(matrix(y,ncol=p))-(lt-alpha*er(matrix(Theta[t,],ncol=p))))+((t(nu)%*%nu-t(tvprime)%*%tvprime)/(2*sigma^2))  # log acceptance ratio
+    if(!brpetel_log_accept(ut,u))
     {Theta[t+1,]=Theta[t,]
     }else{
    raflag=solvepro(u1,v1,Vy%*%tvprime,matrix(y,ncol=p))
-     if(raflag[D-d+1]==0)
+     if(raflag[D+1]==0 || sqrt(sum((raflag[1:D]-Theta[t,])^2)) > brpetel_control()$projection_tol)
       {Theta[t+1,]=Theta[t,]
       }else{
         Theta[t+1,]=y
@@ -218,7 +176,7 @@ for(time in 1:Total_time)
   }
   
   }
-  Theta_1=Theta[2000:L,]
+  Theta_1=Theta[keep,,drop=FALSE]
   th_1=Theta_1[,1]-Theta_1[,3]
  
  
@@ -253,7 +211,7 @@ for(time in 1:Total_time)
  {Theta[t+1,]=Theta[t,]
  }else{
    y=aflag[1:(m*p)]
-   if(t(y)%*%y>100){
+   if(sum(y^2)>100^2){
      Theta[t+1,]=Theta[t,]
    }else{
    U1=svd(matrix(y,ncol=p))$u[,1:r]
@@ -264,12 +222,12 @@ for(time in 1:Total_time)
    tvprime=t(Vy)%*%(Theta[t,]-y)
    u=runif(1,0,1)
    qy=n*er(matrix(y,ncol=p))
-   ut=exp(-qy+q0)*exp((t(nu)%*%nu-t(tvprime)%*%tvprime)/(2*sigma^2))
-   if(u>ut)
+  ut=(-qy+q0)+((t(nu)%*%nu-t(tvprime)%*%tvprime)/(2*sigma^2))  # log acceptance ratio
+   if(!brpetel_log_accept(ut,u))
    {Theta[t+1,]=Theta[t,]
    }else{
      raflag=solvepro(u1,v1,Vy%*%tvprime,matrix(y,ncol=p))
-     if(raflag[D-d+1]==0)
+     if(raflag[D+1]==0 || sqrt(sum((raflag[1:D]-Theta[t,])^2)) > brpetel_control()$projection_tol)
      {Theta[t+1,]=Theta[t,]
      }else{
        Theta[t+1,]=y
@@ -284,7 +242,7 @@ for(time in 1:Total_time)
    }
  
  }
- Theta_2=Theta[2000:L,]
+ Theta_2=Theta[keep,,drop=FALSE]
  th_2=Theta_2[,1]-Theta_2[,3]
  
  
@@ -306,13 +264,13 @@ for(time in 1:Total_time)
  
  for(t in 1:L)
  {y=mvrnorm(1,Theta[t,],sigma^2*diag(1,D))
- if(t(y)%*%y>100){
+ if(sum(y^2)>100^2){
    Theta[t+1,]=Theta[t,]
  }else{
   u=runif(1,0,1)
    qy=n*er(matrix(y,ncol=p))
-   ut=exp(-qy+q0)
-   if(u>ut)
+  ut=-qy+q0  # log acceptance ratio
+   if(!brpetel_log_accept(ut,u))
    {Theta[t+1,]=Theta[t,]
    }else{ Theta[t+1,]=y
        q0=qy
@@ -322,7 +280,7 @@ for(time in 1:Total_time)
  
  }
  }
- Theta_3=Theta[2000:L,]
+ Theta_3=Theta[keep,,drop=FALSE]
  th_3=Theta_3[,1]-Theta_3[,3]
  
  
@@ -334,17 +292,17 @@ th_list=list(th_1,th_2,th_3)
  {th=th_list[[i]]
  
  
- seqq=sort(th)
- l1=seqq[length(th)*0.05]
- u1=seqq[length(th)*0.95]
- l2=seqq[length(th)*0.025]
- u2=seqq[length(th)*0.975]
+ limits=quantile(th, c(0.05,0.95,0.025,0.975), type=1, names=FALSE)
+ l1=limits[1]
+ u1=limits[2]
+ l2=limits[3]
+ u2=limits[4]
  
  cl90[i]=cl90[i]+(u1-l1)/Total_time
  cl95[i]=cl95[i]+(u2-l2)/Total_time
  if((-1<=u1)&&(-1>=l1))
    covpp90[i]=covpp90[i]+1/Total_time
- if((-1<=u2)&&(-1>=l1))
+ if((-1<=u2)&&(-1>=l2))
    covpp95[i]=covpp95[i]+1/Total_time
  
  mcmc_chain <- mcmc(th)
@@ -366,7 +324,7 @@ th_list=list(th_1,th_2,th_3)
 ##### get the plot
 
 data <- data.frame(value = c(th_3, th_2,th_1),group= factor(rep(c("1","2","3"),
-                                     c(length(th_3),length(th_2),length(th_2)))))
+                                     c(length(th_3),length(th_2),length(th_1)))))
 
 data$group <- factor(data$group, levels = c("1","2","3"))
 
@@ -380,7 +338,7 @@ density_data <- data %>%
   ungroup()
 # Plot
 
-ggplot(density_data, aes(x = x, y = y, color = group)) +
+density_plot <- ggplot(density_data, aes(x = x, y = y, color = group)) +
   geom_line(size = 1.1) +
  
   scale_color_discrete(
@@ -391,7 +349,7 @@ ggplot(density_data, aes(x = x, y = y, color = group)) +
     )
   )   +
   labs(title="",
-       x = expression(theta[11]-theta[21]), y = "Density"
+       x = expression(theta[11]-theta[12]), y = "Density"
   ) +
   guides(
     color = guide_legend(title = "Legend"),
@@ -424,6 +382,8 @@ ggplot(density_data, aes(x = x, y = y, color = group)) +
 
 
 
+if (interactive()) print(density_plot)
+
 print("toy_multi_response_linear")
 print("n")
 print(n)
@@ -441,8 +401,3 @@ print("ESS")
 print(ESSize)
 print("MSE")
 print(MSE)
- 
-
-
-
- 

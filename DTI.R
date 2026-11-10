@@ -1,9 +1,19 @@
+# Load numerical routines.
+.brpetel_sources <- Filter(Negate(is.null), lapply(sys.frames(), function(f) f$ofile))
+.brpetel_file <- if (length(.brpetel_sources)) tail(.brpetel_sources,1)[[1]] else NULL
+if (is.null(.brpetel_file)) {
+  .brpetel_arg <- grep("^--file=", commandArgs(FALSE), value = TRUE)
+  if (length(.brpetel_arg)) .brpetel_file <- sub("^--file=", "", .brpetel_arg[1])
+}
+.brpetel_dir <- if (is.null(.brpetel_file)) getwd() else dirname(normalizePath(.brpetel_file))
+source(file.path(.brpetel_dir, "brpetel_numerics.R"))
+
 ####Code for Mean parameter inference for diffusion tensors######
  
 #########################Load data#########################################################
 
 #########################################################################################
-load("DTI.Rdata")
+load(file.path(.brpetel_dir, "DTI.Rdata"))
 library(CholWishart)
 library(pracma)
 library(MASS)
@@ -40,9 +50,9 @@ covppeigen95=rep(0,2)
 covppeigen90=rep(0,2)
 covppFA95=rep(0,2)
 covppFA90=rep(0,2)
-Total_time=10
-type="intrinsic" #intrinsic mean
-#ype="extrinsic" ##extrinsic mean
+Total_time=getOption("brpetel.replicates", 10L)
+type=match.arg(getOption("brpetel.dti_type", "intrinsic"),
+               c("intrinsic", "extrinsic"))
 
 ###################Define Loss function and gradient of Loss function###################
 
@@ -113,60 +123,8 @@ return((a$vectors)%*%diag((a$values>0)*(a$values))%*%t(a$vectors))
 
 
 lel <- function(w,l0,Xg) {
- 
-  n <- nrow(Xg)   
-  a0 <- exp(Xg %*% l0)
-  H <- matrix(0, ncol = d, nrow = d)
-  G <- rep(0, d)
-  iend <- 1
-  ite=0
-  tryCatch({
-    while (iend == 1) {
-      ite=ite+1
-      Xg_weighted <- sweep(Xg, 1, a0, "*")
-      H <- t(Xg) %*% Xg_weighted / n
-      G <- colSums(Xg_weighted) / n
-      gamma <- 1
-      HG=solve(H) %*% G
-      l1 <- l0 - gamma * HG
-      
-      a1 <- exp(Xg %*% l1)
-      
-      
-      if (mean(a1) <= mean(a0)) {
-        l0 <- l1
-        a0 <- a1
-      } else {
-        iiend <- 1
-        while (iiend == 1 && gamma > 0.00001) {
-          gamma <- gamma * 0.5
-          l1 <- l0 - gamma * HG
-          a1 <- exp(Xg %*% l1)
-          if (mean(a1) <= mean(a0)) {
-            iiend <- 0
-          }
-        }
-        l0 <- l1
-        a0 <- a1
-      }
-      
-      if ((norm(HG) <= 0.000001) || ite>10) {
-        iend <- 0
-      }
-    }
-    
-    # Compute the final statistics without a loop
-    lss <- Xg %*% l0
-    s <- sum(exp(lss))
-    
-    return(c(l0,sum(lss) - n * log(s)))},
-    
-    error = function(e) {
-      # If an error occurs (i.e., matrix is not positive definite), return 0
-      return(c(rep(0,d),-Inf))
-    })
-  
-  
+  fit <- brpetel_etel(Xg)
+  c(fit$lambda, fit$logL)
 }
 
  
@@ -175,7 +133,7 @@ for(time in 1:Total_time)
 { ###################Subsample data###################
   
   ##################################################################################
-n=1000
+n=getOption("brpetel.n", 1000L)
 hh=sample(seq(1,dim(Xtotal)[1],1),n,replace=TRUE)
 X=Xtotal[hh,]
 
@@ -198,7 +156,7 @@ gg1=w}
 #################select covariance matrix I used in RRWM algorithm################
 
 alpha=2*log(n)
-L=1000
+L=getOption("brpetel.steps", 1000L)
 accp=0
 theta0=gg1
 Theta=matrix(0,nrow=L+1,ncol=D)
@@ -210,11 +168,12 @@ sigma=0.018
 lt0=lel(matrix(Theta[1,],ncol=p),rep(0,d),Xg0)
 lambda=lt0[1:d]
 lt=lt0[d+1]
+brpetel_check_initial(lt)
 for(t in 1:L)
 {nu1=mvrnorm(1,rep(0,d),sigma^2*diag(1,d))
 nu=V%*%nu1
 y=Theta[t,]+nu
-if ( min(eigen(matrix(y,ncol=p))$values)<0)
+if ( min(eigen(matrix(y,ncol=p), symmetric=TRUE)$values)<=0)
 {Theta[t+1,]=Theta[t,]
 }else{
   tvprime=t(V)%*%(Theta[t,]-y)
@@ -224,8 +183,8 @@ if ( min(eigen(matrix(y,ncol=p))$values)<0)
   u=runif(1,0,1)
   ly0=lel(matrix(y,ncol=p),lambda,Xgy)
   ly=ly0[d+1]
-  u0=exp(ly-alpha*risky-(lt-alpha*risk0))*exp((t(nu)%*%nu-t(tvprime)%*%tvprime)/(2*sigma^2))
-  if(u>u0)
+  u0=(ly-alpha*risky-(lt-alpha*risk0))+((t(nu)%*%nu-t(tvprime)%*%tvprime)/(2*sigma^2))  # log acceptance ratio
+  if(!brpetel_log_accept(u0,u))
   {Theta[t+1,]=Theta[t,]
   }else{
     Theta[t+1,]=y
@@ -238,7 +197,7 @@ if ( min(eigen(matrix(y,ncol=p))$values)<0)
 
 
 
-burnin=100
+burnin=getOption("brpetel.burnin", 100L)
 TTheta=Theta[(burnin+1):L,]
 Thetap0=apply(TTheta,2,mean)
 Thetap=project1(matrix(Thetap0,ncol=p))
@@ -256,7 +215,7 @@ I=Vthetap%*%Sigmap%*%t(Vthetap)+0.01*nullspace(t(Vthetap))%*%t(nullspace(t(Vthet
 
  
 alpha=2*log(n)
-L=3000
+L=getOption("brpetel.steps", 3000L)
 accp=0
 theta0=gg1
 Theta=matrix(0,nrow=L+1,ncol=D)
@@ -268,12 +227,14 @@ risk0=Xg[[2]]
  lt0=lel(matrix(Theta[1,],ncol=p),rep(0,d),Xg0)
 lambda=lt0[1:d]
 lt=lt0[d+1]
+brpetel_check_initial(lt)
 sigma=1.1
+# V and I are fixed in this chain, so the tangent Gaussian normalizers cancel.
 for(t in 1:L)
 {nu1=mvrnorm(1,rep(0,D),sigma^2*I)
 nu=V%*%t(V)%*%nu1
 y=Theta[t,]+nu
-if ( min(eigen(matrix(y,ncol=p))$values)<0)
+if ( min(eigen(matrix(y,ncol=p), symmetric=TRUE)$values)<=0)
 {Theta[t+1,]=Theta[t,]
 }else{
   tvprime=t(V)%*%(Theta[t,]-y)
@@ -289,8 +250,8 @@ if ( min(eigen(matrix(y,ncol=p))$values)<0)
  
   a1=(t(nu)%*%V%*%solve(t(V)%*%I%*%V)%*%t(V)%*%nu)/(2*sigma^2)
   a2=(t(tvprime)%*%solve(t(V)%*%I%*%V)%*%tvprime)/(2*sigma^2)
-  u0=exp(ly-alpha*risky-(lt-alpha*risk0))*exp(a1-a2)
-  if(u>u0)
+  u0=(ly-alpha*risky-(lt-alpha*risk0))+(a1-a2)  # log acceptance ratio
+  if(!brpetel_log_accept(u0,u))
   {Theta[t+1,]=Theta[t,]
   }else{
     Theta[t+1,]=y
@@ -308,7 +269,7 @@ if ( min(eigen(matrix(y,ncol=p))$values)<0)
 
 
 
-burnin=500
+burnin=getOption("brpetel.burnin", 500L)
 Theta_1=Theta[(burnin+1):L,]
  
 
@@ -339,12 +300,12 @@ return(a1)
 m=7
 v=5
 parawishart<-function(m)
-{return(m*SumX+(v-p-1))
+{return(m*SumX+(v-p-1)*diag(p))
 }
 
 
 
-L=600
+L=getOption("brpetel.steps", 600L)
 accp=0
 
 Theta=matrix(0,nrow=L+1,ncol=D)
@@ -370,7 +331,7 @@ if ((y>=5)&&(y<=50)){
 }
 
 
-burnin=300
+burnin=getOption("brpetel.burnin", 300L)
 if (type=="extrinsic")
 {Theta_2=Theta[(burnin+1):L,]}else{
    TTheta=Theta[(burnin+1):L,]
@@ -393,7 +354,7 @@ if (type=="extrinsic")
    }
    
    
-   bw_barycenter_cov <- function(Sigmas, max_iter = 100L, tol = 1e-6,   verbose = FALSE) {
+   bw_barycenter_cov <- function(Sigmas, max_iter = getOption("brpetel.barycenter_max_iter", 100L), tol = 1e-6,   verbose = FALSE) {
      m <- length(Sigmas)
      d <- nrow(Sigmas[[1]])
      w <- rep(1/m, m)
@@ -424,7 +385,7 @@ if (type=="extrinsic")
    
   for(k in 1:(L-burnin))
   {w=matrix(TTheta[k,],ncol=p)
-  N=3000
+  N=getOption("brpetel.barycenter_draws", 3000L)
   Sigmas_sample <- replicate(N, rWishart1(mseq[k],w/mseq[k]), simplify = FALSE)
   w <- bw_barycenter_cov(Sigmas_sample, verbose = TRUE)
   
@@ -458,12 +419,7 @@ for (i in 1:dim(TTheta)[1])
    ThetaFA[i]=sqrt(3/2)*sqrt(n1)/sqrt(d1)
 }
 # 
-seq=sort(ThetaFA)
-
-l1=seq[length(ThetaFA)*0.05]
-u1=seq[length(ThetaFA)*0.95]
-l2=seq[length(ThetaFA)*0.025]
-u2=seq[length(ThetaFA)*0.975]
+intervals=quantile(ThetaFA, c(0.05,0.95,0.025,0.975), type=1, names=FALSE)
 
 lam=eigen(theta_true)$values
 hatlam=mean(lam)
@@ -475,26 +431,22 @@ n1=n1+(lam[j]-hatlam)^2}
 true_u=sqrt(3/2)*sqrt(n1)/sqrt(d1)
 
 
-if((true_u<=u1)&&(true_u>=l1))
+if((true_u<=intervals[2])&&(true_u>=intervals[1]))
   covppFA90[jj]= covppFA90[jj]+1
 
-if((true_u<=u2)&&(true_u>=l2))
+if((true_u<=intervals[4])&&(true_u>=intervals[3]))
   covppFA95[jj]=covppFA95[jj]+1
 
 ################################################
 #################################Trace##########
 Thetatr=apply(TTheta[,c(1,5,9)],1,sum)
-seq=sort(Thetatr)
-l1=seq[length(Thetatr)*0.05]
-u1=seq[length(Thetatr)*0.95]
-l2=seq[length(Thetatr)*0.025]
-u2=seq[length(Thetatr)*0.975]
+intervals=quantile(Thetatr, c(0.05,0.95,0.025,0.975), type=1, names=FALSE)
 
 true_u=theta_true[1,1]+theta_true[2,2]+theta_true[3,3]
-if((true_u<=u1)&&(true_u>=l1))
+if((true_u<=intervals[2])&&(true_u>=intervals[1]))
   covpptr90[jj]= covpptr90[jj]+1
 
-if((true_u<=u2)&&(true_u>=l2))
+if((true_u<=intervals[4])&&(true_u>=intervals[3]))
   covpptr95[jj]=covpptr95[jj]+1
 
 ################################################
@@ -502,17 +454,13 @@ if((true_u<=u2)&&(true_u>=l2))
 Thetaop=numeric()
 for (i in 1:dim(TTheta)[1])
   Thetaop[i]=max(eigen(matrix(TTheta[i,],p))$values)
-seq=sort(Thetaop)
-l1=seq[length(Thetaop)*0.05]
-u1=seq[length(Thetaop)*0.95]
-l2=seq[length(Thetaop)*0.025]
-u2=seq[length(Thetaop)*0.975]
+intervals=quantile(Thetaop, c(0.05,0.95,0.025,0.975), type=1, names=FALSE)
 
 true_u=max(eigen(theta_true)$values)
-if((true_u<=u1)&&(true_u>=l1))
+if((true_u<=intervals[2])&&(true_u>=intervals[1]))
   covppeigen90[jj]=covppeigen90[jj]+1
 
-if((true_u<=u2)&&(true_u>=l2))
+if((true_u<=intervals[4])&&(true_u>=intervals[3]))
   covppeigen95[jj]=covppeigen95[jj]+1
 
 }
@@ -526,11 +474,4 @@ covpptr95
 covppeigen95 
 covppeigen90 
 covppFA95 
-covppFA90 
-
-
-
-
-
-
-  
+covppFA90
